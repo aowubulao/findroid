@@ -7,6 +7,8 @@ import java.util.UUID
 import org.jellyfin.sdk.model.api.MediaProtocol
 import org.jellyfin.sdk.model.api.MediaSourceInfo
 
+const val DOWNLOAD_SUFFIX = ".download"
+
 data class FindroidSource(
     val id: String,
     val name: String,
@@ -15,7 +17,13 @@ data class FindroidSource(
     val size: Long,
     val mediaStreams: List<FindroidMediaStream>,
     val downloadId: Long? = null,
-)
+) {
+    val isDownloading: Boolean
+        get() = type == FindroidSourceType.LOCAL && path.endsWith(DOWNLOAD_SUFFIX)
+
+    val isDownloaded: Boolean
+        get() = type == FindroidSourceType.LOCAL && !isDownloading
+}
 
 suspend fun MediaSourceInfo.toFindroidSource(
     jellyfinRepository: JellyfinRepository,
@@ -55,7 +63,10 @@ suspend fun FindroidSourceDto.toFindroidSource(
         path = path,
         size = File(path).length(),
         mediaStreams =
-            serverDatabaseDao.getMediaStreamsBySourceId(id).map { it.toFindroidMediaStream() },
+            serverDatabaseDao
+                .getMediaStreamsBySourceId(id)
+                .filterNot { it.path.endsWith(DOWNLOAD_SUFFIX) }
+                .map { it.toFindroidMediaStream() },
         downloadId = downloadId,
     )
 }

@@ -6,6 +6,7 @@ import dagger.hilt.android.lifecycle.HiltViewModel
 import dev.jdtech.jellyfin.models.FindroidEpisode
 import dev.jdtech.jellyfin.models.FindroidItemPerson
 import dev.jdtech.jellyfin.models.FindroidShow
+import dev.jdtech.jellyfin.repository.DownloadReconciler
 import dev.jdtech.jellyfin.repository.JellyfinRepository
 import java.util.UUID
 import javax.inject.Inject
@@ -17,7 +18,10 @@ import kotlinx.coroutines.withContext
 import org.jellyfin.sdk.model.api.PersonKind
 
 @HiltViewModel
-class ShowViewModel @Inject constructor(private val repository: JellyfinRepository) : ViewModel() {
+class ShowViewModel
+@Inject
+constructor(private val repository: JellyfinRepository, private val downloads: DownloadReconciler) :
+    ViewModel() {
     private val _state = MutableStateFlow(ShowState())
     val state = _state.asStateFlow()
 
@@ -27,6 +31,7 @@ class ShowViewModel @Inject constructor(private val repository: JellyfinReposito
         this.showId = showId
         viewModelScope.launch {
             try {
+                downloads.reconcilePendingDownloads()
                 val show = repository.getShow(showId)
                 val nextUp = getNextUp(showId)
                 val seasons = repository.getSeasons(showId)

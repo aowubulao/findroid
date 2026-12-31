@@ -6,12 +6,12 @@ import dev.jdtech.jellyfin.models.FindroidChapter
 import dev.jdtech.jellyfin.models.FindroidEpisode
 import dev.jdtech.jellyfin.models.FindroidItem
 import dev.jdtech.jellyfin.models.FindroidMovie
-import dev.jdtech.jellyfin.models.FindroidSourceType
 import dev.jdtech.jellyfin.models.FindroidSources
 import dev.jdtech.jellyfin.player.core.domain.models.ExternalSubtitle
 import dev.jdtech.jellyfin.player.core.domain.models.PlayerChapter
 import dev.jdtech.jellyfin.player.core.domain.models.PlayerItem
 import dev.jdtech.jellyfin.player.core.domain.models.TrickplayInfo
+import dev.jdtech.jellyfin.repository.DownloadReconciler
 import dev.jdtech.jellyfin.repository.JellyfinRepository
 import java.util.UUID
 import javax.inject.Inject
@@ -20,7 +20,12 @@ import org.jellyfin.sdk.model.api.ItemFields
 import org.jellyfin.sdk.model.api.MediaStreamType
 import timber.log.Timber
 
-class PlaylistManager @Inject internal constructor(private val repository: JellyfinRepository) {
+class PlaylistManager
+@Inject
+internal constructor(
+    private val repository: JellyfinRepository,
+    private val downloads: DownloadReconciler,
+) {
     private var startItem: FindroidItem? = null
     private var items: List<FindroidItem> = emptyList()
     private val playerItems: MutableList<PlayerItem> = mutableListOf()
@@ -34,6 +39,12 @@ class PlaylistManager @Inject internal constructor(private val repository: Jelly
     ): PlayerItem? {
         Timber.d("Retrieving initial player item")
 
+        if (
+            itemKind == BaseItemKind.SERIES ||
+                itemKind == BaseItemKind.SEASON ||
+                itemKind == BaseItemKind.EPISODE
+        )
+            downloads.reconcilePendingDownloads()
         val initialItem =
             when (itemKind) {
                 BaseItemKind.MOVIE -> {
@@ -43,17 +54,15 @@ class PlaylistManager @Inject internal constructor(private val repository: Jelly
                     movie
                 }
                 BaseItemKind.SERIES -> {
-                    val nextUpEpisode = repository.getNextUp(itemId).firstOrNull()
+                    val nextUpEpisode =
+                        repository.getNextUp(itemId).firstOrNull { it.canPlay && !it.missing }
 
                     val season =
                         if (nextUpEpisode != null) {
                             repository.getSeason(nextUpEpisode.seasonId)
                         } else {
                             val seasons = repository.getSeasons(itemId)
-                            if (seasons.isEmpty()) {
-                                return null
-                            }
-                            seasons.first()
+                            seasons.firstOrNull { it.canPlay } ?: return null
                         }
 
                     val episodes =
@@ -63,7 +72,7 @@ class PlaylistManager @Inject internal constructor(private val repository: Jelly
                                 seasonId = season.id,
                                 fields = listOf(ItemFields.CHAPTERS, ItemFields.TRICKPLAY),
                             )
-                            .filter { !it.missing }
+                            .filter { it.canPlay && !it.missing }
 
                     if (episodes.isEmpty()) {
                         return null
@@ -83,7 +92,7 @@ class PlaylistManager @Inject internal constructor(private val repository: Jelly
                                 seasonId = season.id,
                                 fields = listOf(ItemFields.CHAPTERS, ItemFields.TRICKPLAY),
                             )
-                            .filter { !it.missing }
+                            .filter { it.canPlay && !it.missing }
 
                     if (episodes.isEmpty()) {
                         return null
@@ -104,7 +113,7 @@ class PlaylistManager @Inject internal constructor(private val repository: Jelly
                                 seasonId = episode.seasonId,
                                 fields = listOf(ItemFields.CHAPTERS, ItemFields.TRICKPLAY),
                             )
-                            .filter { !it.missing }
+                            .filter { it.canPlay && !it.missing }
 
                     items = episodes
                     episode
@@ -122,7 +131,7 @@ class PlaylistManager @Inject internal constructor(private val repository: Jelly
 
         val playbackPosition =
             if (!startFromBeginning) initialItem.playbackPositionTicks.div(10000) else 0
-        val playerItem = initialItem.toPlayerItem(mediaSourceIndex, playbackPosition)
+        val playerItem = initialItem.toPlayerItem(mediaSourceIndex, playbackPosition) ?: return null
         playerItems.add(playerItem)
 
         return playerItem
@@ -203,16 +212,15 @@ class PlaylistManager @Inject internal constructor(private val repository: Jelly
     private suspend fun FindroidItem.toPlayerItem(
         mediaSourceIndex: Int?,
         playbackPosition: Long,
-    ): PlayerItem {
+    ): PlayerItem? {
         Timber.d("Converting FindroidItem ${this.id} to PlayerItem")
 
+        downloads.reconcileDownloads(id)
         val mediaSources = repository.getMediaSources(id, true)
         val mediaSource =
-            if (mediaSourceIndex == null) {
-                mediaSources.firstOrNull { it.type == FindroidSourceType.LOCAL } ?: mediaSources[0]
-            } else {
-                mediaSources[mediaSourceIndex]
-            }
+            (mediaSourceIndex?.let { mediaSources.getOrNull(it) }?.takeUnless { it.isDownloading }
+                ?: mediaSources.firstOrNull { it.isDownloaded }
+                ?: mediaSources.firstOrNull { !it.isDownloading }) ?: return null
         val externalSubtitles =
             mediaSource.mediaStreams
                 .filter { mediaStream ->

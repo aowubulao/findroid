@@ -18,12 +18,15 @@ import javax.inject.Singleton
 object DatabaseModule {
     @Singleton
     @Provides
-    fun provideServerDatabaseDao(@ApplicationContext app: Context): ServerDatabaseDao {
+    fun provideServerDatabase(@ApplicationContext app: Context): ServerDatabase {
         return Room.databaseBuilder(app.applicationContext, ServerDatabase::class.java, "servers")
             .setDriver(AndroidSQLiteDriver())
             .addMigrations(MIGRATION_6_7)
             .fallbackToDestructiveMigration(dropAllTables = true)
             .build()
-            .getServerDatabaseDao()
     }
+
+    @Provides
+    fun provideServerDatabaseDao(database: ServerDatabase): ServerDatabaseDao =
+        database.getServerDatabaseDao()
 }

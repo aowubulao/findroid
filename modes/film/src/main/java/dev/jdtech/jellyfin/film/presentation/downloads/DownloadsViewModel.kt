@@ -10,6 +10,7 @@ import dev.jdtech.jellyfin.models.CollectionSection
 import dev.jdtech.jellyfin.models.FindroidMovie
 import dev.jdtech.jellyfin.models.FindroidShow
 import dev.jdtech.jellyfin.models.UiText
+import dev.jdtech.jellyfin.repository.DownloadReconciler
 import dev.jdtech.jellyfin.repository.JellyfinRepository
 import javax.inject.Inject
 import kotlinx.coroutines.Dispatchers
@@ -19,7 +20,9 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
 @HiltViewModel
-class DownloadsViewModel @Inject constructor(private val repository: JellyfinRepository) :
+class DownloadsViewModel
+@Inject
+constructor(private val repository: JellyfinRepository, private val downloads: DownloadReconciler) :
     ViewModel() {
     private val _state = MutableStateFlow(CollectionState())
     val state = _state.asStateFlow()
@@ -29,6 +32,7 @@ class DownloadsViewModel @Inject constructor(private val repository: JellyfinRep
             _state.emit(_state.value.copy(isLoading = true, error = null))
 
             try {
+                downloads.reconcilePendingDownloads()
                 val items = repository.getDownloads()
 
                 val sections = mutableListOf<CollectionSection>()

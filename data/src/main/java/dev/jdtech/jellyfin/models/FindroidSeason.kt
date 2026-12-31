@@ -59,7 +59,7 @@ suspend fun FindroidSeasonDto.toFindroidSeason(
         overview = overview,
         played = userData.played,
         favorite = userData.favorite,
-        canPlay = true,
+        canPlay = database.hasDownloadedEpisodeInSeason(id),
         canDownload = false,
         unplayedItemCount = null,
         indexNumber = indexNumber,

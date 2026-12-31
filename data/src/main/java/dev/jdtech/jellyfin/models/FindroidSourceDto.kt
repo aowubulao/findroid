@@ -12,6 +12,7 @@ data class FindroidSourceDto(
     val type: FindroidSourceType,
     val path: String,
     val downloadId: Long? = null,
+    val retryPath: String? = null,
 )
 
 fun FindroidSource.toFindroidSourceDto(itemId: UUID, path: String): FindroidSourceDto {

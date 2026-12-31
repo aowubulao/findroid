@@ -1,18 +1,20 @@
 package dev.jdtech.jellyfin.core.presentation.downloader
 
 import android.app.DownloadManager
-import android.os.Handler
-import android.os.Looper
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import dagger.hilt.android.lifecycle.HiltViewModel
+import dev.jdtech.jellyfin.core.R
 import dev.jdtech.jellyfin.models.FindroidItem
 import dev.jdtech.jellyfin.models.FindroidSourceType
-import dev.jdtech.jellyfin.models.isDownloading
+import dev.jdtech.jellyfin.models.UiText
 import dev.jdtech.jellyfin.utils.Downloader
+import dev.jdtech.jellyfin.utils.failedDownload
 import javax.inject.Inject
-import kotlinx.coroutines.Runnable
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.receiveAsFlow
@@ -23,105 +25,127 @@ class DownloaderViewModel @Inject constructor(private val downloader: Downloader
     private val _state = MutableStateFlow(DownloaderState())
     val state = _state.asStateFlow()
 
-    private val eventsChannel = Channel<DownloaderEvent>()
+    private val eventsChannel = Channel<DownloaderEvent>(Channel.BUFFERED)
     val events = eventsChannel.receiveAsFlow()
 
-    var downloadId: Long? = null
-
-    private val handler = Handler(Looper.getMainLooper())
+    private var sourceId: String? = null
+    private var downloadId: Long? = null
+    private var tracking: Job? = null
+    private var removal: Job? = null
 
     fun update(item: FindroidItem) {
-        viewModelScope.launch {
-            if (item.isDownloading()) {
-                val source =
-                    item.sources.firstOrNull { it.type == FindroidSourceType.LOCAL }
-                        ?: return@launch
-                this@DownloaderViewModel.downloadId = source.downloadId
-                pollDownloadProgress(source.downloadId)
-            }
+        if (_state.value.preparing || removal?.isActive == true) return
+        val source = item.sources.firstOrNull { it.isDownloading }
+        if (source == null) {
+            if (item.sources.any { it.isDownloaded })
+                viewModelScope.launch { downloader.reconcileDownloads(item.id) }
+            return
+        }
+        if (source.id == sourceId && source.downloadId == downloadId) return
+        tracking?.cancel()
+        sourceId = source.id
+        downloadId = source.downloadId
+        _state.value = DownloaderState(status = DownloadManager.STATUS_PENDING)
+        tracking = viewModelScope.launch {
+            val restored = downloader.reconcileDownloads(item.id).firstOrNull { it.id == source.id }
+            val id = restored?.downloadId ?: source.downloadId
+            downloadId = id
+            if (id == null) _state.value = failedDownload(R.string.download_task_missing)
+            else pollDownloadProgress(id)
         }
     }
 
-    private fun download(item: FindroidItem, storageIndex: Int = 0) {
-        viewModelScope.launch {
-            _state.emit(DownloaderState(status = DownloadManager.STATUS_PENDING))
-            val (downloadId, uiText) =
-                downloader.downloadItem(
-                    item = item,
-                    sourceId = item.sources.first().id,
-                    storageIndex = storageIndex,
-                )
-            if (downloadId != -1L) {
-                this@DownloaderViewModel.downloadId = downloadId
-                pollDownloadProgress(downloadId)
+    private fun download(item: FindroidItem, storageIndex: Int) {
+        if (_state.value.isActive || _state.value.preparing || removal?.isActive == true) return
+        val selected =
+            sourceId
+                ?: item.sources.firstOrNull { it.isDownloading }?.id
+                ?: item.sources.firstOrNull { it.type == FindroidSourceType.REMOTE }?.id
+                ?: return
+        val retryId = downloadId.takeIf { _state.value.status == DownloadManager.STATUS_FAILED }
+        sourceId = selected
+        tracking?.cancel()
+        _state.value = DownloaderState(preparing = true)
+        tracking = viewModelScope.launch {
+            val (id, error) = downloader.downloadItem(item, selected, storageIndex, retryId)
+            if (id < 0) {
+                downloadId =
+                    downloader
+                        .reconcileDownloads(item.id)
+                        .firstOrNull { it.id == selected }
+                        ?.downloadId
+                _state.value =
+                    DownloaderState(status = DownloadManager.STATUS_FAILED, errorText = error)
             } else {
-                _state.emit(
-                    DownloaderState(status = DownloadManager.STATUS_FAILED, errorText = uiText)
-                )
+                downloadId = id
+                pollDownloadProgress(id)
             }
         }
     }
 
-    private fun cancelDownload(item: FindroidItem) {
-        viewModelScope.launch {
-            // Stop progress polling
-            handler.removeCallbacksAndMessages(null)
-
-            // Cancel the download
-            downloadId?.let { downloader.cancelDownload(item = item, downloadId = it) }
-
-            // Emit empty DownloadState
-            _state.emit(DownloaderState())
+    private suspend fun pollDownloadProgress(id: Long) {
+        var lastProgress: Float? = null
+        while (true) {
+            val current = downloader.getProgress(id)
+            val progress =
+                current.progress
+                    ?: lastProgress.takeIf { current.status == DownloadManager.STATUS_PAUSED }
+            _state.value = current.copy(progress = progress)
+            lastProgress = progress
+            if (current.status == DownloadManager.STATUS_SUCCESSFUL)
+                eventsChannel.send(DownloaderEvent.Successful)
+            if (!current.isActive) return
+            delay(1_000)
         }
     }
 
-    private fun deleteDownload(item: FindroidItem) {
-        viewModelScope.launch {
-            downloader.deleteItem(
-                item = item,
-                source = item.sources.first { it.type == FindroidSourceType.LOCAL },
-            )
-            eventsChannel.send(DownloaderEvent.Deleted)
-        }
-    }
-
-    private fun pollDownloadProgress(downloadId: Long?) {
-        handler.removeCallbacksAndMessages(null)
-        val downloadProgressRunnable =
-            object : Runnable {
-                override fun run() {
-                    viewModelScope.launch {
-                        val (status, progress) = downloader.getProgress(downloadId)
-                        _state.emit(
-                            DownloaderState(
-                                status = status,
-                                progress = progress.coerceAtLeast(0) / 100f,
-                            )
-                        )
+    private fun removeDownload(item: FindroidItem, completed: Boolean) {
+        if (removal?.isActive == true) return
+        val preparing = _state.value.preparing
+        val previous = tracking
+        previous?.cancel()
+        removal = viewModelScope.launch {
+            previous?.join()
+            val local = item.sources.firstOrNull { it.isDownloaded }
+            try {
+                if (completed && local != null) {
+                    sourceId = local.id
+                    downloadId = local.downloadId
+                    downloader.deleteItem(item, local)
+                } else
+                    sourceId?.let { selected ->
+                        if (preparing || downloadId == null) {
+                            downloadId =
+                                downloader
+                                    .reconcileDownloads(item.id)
+                                    .firstOrNull { it.id == selected }
+                                    ?.downloadId
+                        }
+                        downloader.cancelDownload(item, selected, downloadId)
                     }
-
-                    if (_state.value.status == DownloadManager.STATUS_SUCCESSFUL) {
-                        eventsChannel.trySend(DownloaderEvent.Successful)
-                    }
-
-                    if (_state.value.isDownloading) {
-                        handler.postDelayed(this, 1000L)
-                    }
-                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (_: RuntimeException) {
+                _state.value =
+                    DownloaderState(
+                        status = DownloadManager.STATUS_FAILED,
+                        errorText = UiText.StringResource(R.string.download_remove_failed),
+                    )
+                return@launch
             }
-        handler.post(downloadProgressRunnable)
+            val refresh = completed || downloadId != null || item.sources.any { it.isDownloading }
+            sourceId = null
+            downloadId = null
+            _state.value = DownloaderState()
+            if (refresh) eventsChannel.send(DownloaderEvent.Deleted)
+        }
     }
 
     fun onAction(action: DownloaderAction) {
         when (action) {
             is DownloaderAction.Download -> download(action.item, action.storageIndex)
-            is DownloaderAction.DeleteDownload -> deleteDownload(action.item)
-            is DownloaderAction.CancelDownload -> cancelDownload(action.item)
+            is DownloaderAction.DeleteDownload -> removeDownload(action.item, completed = true)
+            is DownloaderAction.CancelDownload -> removeDownload(action.item, completed = false)
         }
-    }
-
-    override fun onCleared() {
-        super.onCleared()
-        handler.removeCallbacksAndMessages(null)
     }
 }

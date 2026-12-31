@@ -6,18 +6,22 @@ import android.net.Uri
 import android.os.Environment
 import android.os.StatFs
 import android.text.format.Formatter
-import androidx.core.net.toUri
+import androidx.room3.withWriteTransaction
 import androidx.work.OneTimeWorkRequestBuilder
 import androidx.work.WorkManager
 import androidx.work.workDataOf
 import dev.jdtech.jellyfin.core.R as CoreR
-import dev.jdtech.jellyfin.database.ServerDatabaseDao
+import dev.jdtech.jellyfin.core.presentation.downloader.DownloaderState
+import dev.jdtech.jellyfin.database.ServerDatabase
+import dev.jdtech.jellyfin.models.DOWNLOAD_SUFFIX
 import dev.jdtech.jellyfin.models.FindroidEpisode
 import dev.jdtech.jellyfin.models.FindroidItem
+import dev.jdtech.jellyfin.models.FindroidMediaStreamDto
 import dev.jdtech.jellyfin.models.FindroidMovie
 import dev.jdtech.jellyfin.models.FindroidSource
+import dev.jdtech.jellyfin.models.FindroidSourceDto
+import dev.jdtech.jellyfin.models.FindroidSourceType
 import dev.jdtech.jellyfin.models.FindroidSources
-import dev.jdtech.jellyfin.models.FindroidTrickplayInfo
 import dev.jdtech.jellyfin.models.UiText
 import dev.jdtech.jellyfin.models.toFindroidEpisodeDto
 import dev.jdtech.jellyfin.models.toFindroidMediaStreamDto
@@ -25,7 +29,6 @@ import dev.jdtech.jellyfin.models.toFindroidMovieDto
 import dev.jdtech.jellyfin.models.toFindroidSeasonDto
 import dev.jdtech.jellyfin.models.toFindroidSegmentsDto
 import dev.jdtech.jellyfin.models.toFindroidShowDto
-import dev.jdtech.jellyfin.models.toFindroidSource
 import dev.jdtech.jellyfin.models.toFindroidSourceDto
 import dev.jdtech.jellyfin.models.toFindroidTrickplayInfoDto
 import dev.jdtech.jellyfin.models.toFindroidUserDataDto
@@ -34,296 +37,512 @@ import dev.jdtech.jellyfin.settings.domain.AppPreferences
 import dev.jdtech.jellyfin.work.ImagesDownloaderWorker
 import java.io.File
 import java.util.UUID
-import kotlin.Exception
-import kotlin.math.ceil
-import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withContext
 import timber.log.Timber
 
 class DownloaderImpl(
     private val context: Context,
-    private val database: ServerDatabaseDao,
+    private val room: ServerDatabase,
     private val jellyfinRepository: JellyfinRepository,
     private val appPreferences: AppPreferences,
     private val workManager: WorkManager,
 ) : Downloader {
+    private val database = room.getServerDatabaseDao()
     private val downloadManager = context.getSystemService(DownloadManager::class.java)
+    // A receiver, an open detail screen and a retry may all act on the same system request.
+    private val mutations = Mutex()
 
-    // TODO: We should probably move most (if not all) code to a worker.
-    //  At this moment it is possible that some things are not downloaded due to the user leaving
-    //  the current screen
     override suspend fun downloadItem(
         item: FindroidItem,
         sourceId: String,
         storageIndex: Int,
-    ): Pair<Long, UiText?> = coroutineScope {
-        try {
-            val source =
-                jellyfinRepository.getMediaSources(item.id, true).first { it.id == sourceId }
-            val segments = jellyfinRepository.getSegments(item.id)
-            val trickplayInfo =
-                if (item is FindroidSources) {
-                    item.trickplayInfo?.get(sourceId)
-                } else {
-                    null
-                }
-            val storageLocation = context.getExternalFilesDirs(null)[storageIndex]
-            if (
-                storageLocation == null ||
-                    Environment.getExternalStorageState(storageLocation) !=
-                        Environment.MEDIA_MOUNTED
-            ) {
-                return@coroutineScope Pair(
-                    -1,
-                    UiText.StringResource(CoreR.string.storage_unavailable),
-                )
-            }
-            val path =
-                Uri.fromFile(File(storageLocation, "downloads/${item.id}.${source.id}.download"))
-            val stats = StatFs(storageLocation.path)
-            if (stats.availableBytes < source.size) {
-                return@coroutineScope Pair(
-                    -1,
-                    UiText.StringResource(
-                        CoreR.string.not_enough_storage,
-                        Formatter.formatFileSize(context, source.size),
-                        Formatter.formatFileSize(context, stats.availableBytes),
-                    ),
-                )
-            }
-            val request =
-                DownloadManager.Request(source.path.toUri())
-                    .setTitle(item.name)
-                    .setAllowedOverMetered(
-                        appPreferences.getValue(appPreferences.downloadOverMobileData)
-                    )
-                    .setAllowedOverRoaming(
-                        appPreferences.getValue(appPreferences.downloadWhenRoaming)
-                    )
-                    .setNotificationVisibility(
-                        DownloadManager.Request.VISIBILITY_VISIBLE_NOTIFY_COMPLETED
-                    )
-                    .setDestinationUri(path)
-            val downloadId = downloadManager.enqueue(request)
-
-            when (item) {
-                is FindroidMovie -> {
-                    database.insertMovie(
-                        item.toFindroidMovieDto(
-                            appPreferences.getValue(appPreferences.currentServer)
-                        )
-                    )
-                }
-                is FindroidEpisode -> {
-                    val show = jellyfinRepository.getShow(item.seriesId)
-                    database.insertShow(
-                        show.toFindroidShowDto(
-                            appPreferences.getValue(appPreferences.currentServer)
-                        )
-                    )
-                    val season = jellyfinRepository.getSeason(item.seasonId)
-                    database.insertSeason(season.toFindroidSeasonDto())
-                    database.insertEpisode(
-                        item.toFindroidEpisodeDto(
-                            appPreferences.getValue(appPreferences.currentServer)
-                        )
-                    )
-
-                    startImagesDownloader(show)
-                    startImagesDownloader(season)
-                }
-            }
-
-            val sourceDto = source.toFindroidSourceDto(item.id, path.path.orEmpty())
-
-            database.insertSource(sourceDto.copy(downloadId = downloadId))
-            database.insertUserData(item.toFindroidUserDataDto(jellyfinRepository.getUserId()))
-
-            downloadExternalMediaStreams(item, source, storageIndex)
-
-            segments.forEach { database.insertSegment(it.toFindroidSegmentsDto(item.id)) }
-
-            if (trickplayInfo != null) {
-                downloadTrickplayData(item.id, sourceId, trickplayInfo)
-            }
-
-            startImagesDownloader(item)
-            return@coroutineScope Pair(downloadId, null)
-        } catch (e: Exception) {
+        retryDownloadId: Long?,
+    ): Pair<Long, UiText?> =
+        withContext(Dispatchers.IO) {
             try {
-                val source = jellyfinRepository.getMediaSources(item.id).first { it.id == sourceId }
-                deleteItem(item, source)
-            } catch (_: Exception) {}
-            Timber.e(e)
-            return@coroutineScope Pair(
-                -1,
-                if (e.message != null) UiText.DynamicString(e.message!!)
-                else UiText.StringResource(CoreR.string.unknown_error),
-            )
-        }
-    }
-
-    override suspend fun cancelDownload(item: FindroidItem, downloadId: Long) {
-        val source =
-            database.getSourceByDownloadId(downloadId)?.toFindroidSource(database) ?: return
-        if (source.downloadId != null) {
-            downloadManager.remove(source.downloadId!!)
-        }
-        deleteItem(item, source)
-    }
-
-    override suspend fun deleteItem(item: FindroidItem, source: FindroidSource) {
-        when (item) {
-            is FindroidMovie -> {
-                database.deleteMovie(item.id)
-            }
-            is FindroidEpisode -> {
-                database.deleteEpisode(item.id)
-                val remainingEpisodes = database.getEpisodesBySeasonId(item.seasonId)
-                if (remainingEpisodes.isEmpty()) {
-                    database.deleteSeason(item.seasonId)
-                    database.deleteUserData(item.seasonId)
-                    File(context.filesDir, "trickplay/${item.seasonId}").deleteRecursively()
-                    File(context.filesDir, "images/${item.seasonId}").deleteRecursively()
-                    val remainingSeasons = database.getSeasonsByShowId(item.seriesId)
-                    if (remainingSeasons.isEmpty()) {
-                        database.deleteShow(item.seriesId)
-                        database.deleteUserData(item.seriesId)
-                        File(context.filesDir, "trickplay/${item.seriesId}").deleteRecursively()
-                        File(context.filesDir, "images/${item.seriesId}").deleteRecursively()
+                val previous = mutations.withLock {
+                    recoverUnlinkedRequests()
+                    val saved = database.getSources(item.id).firstOrNull { it.id == sourceId }
+                    reusableDownload(saved, retryDownloadId)?.let {
+                        return@withContext it to null
                     }
+                    saved
                 }
-            }
-        }
+                val source =
+                    jellyfinRepository.getMediaSources(item.id, true).firstOrNull {
+                        it.id == sourceId && it.type == FindroidSourceType.REMOTE
+                    }
+                        ?: return@withContext -1L to
+                            UiText.StringResource(CoreR.string.download_source_unavailable)
 
-        database.deleteSource(source.id)
-        File(source.path).delete()
-
-        val mediaStreams = database.getMediaStreamsBySourceId(source.id)
-        for (mediaStream in mediaStreams) {
-            File(mediaStream.path).delete()
-        }
-        database.deleteMediaStreamsBySourceId(source.id)
-
-        database.deleteUserData(item.id)
-
-        File(context.filesDir, "trickplay/${item.id}").deleteRecursively()
-        File(context.filesDir, "images/${item.id}").deleteRecursively()
-    }
-
-    override suspend fun getProgress(downloadId: Long?): Pair<Int, Int> {
-        var downloadStatus = -1
-        var progress = -1
-        if (downloadId == null) {
-            return Pair(downloadStatus, progress)
-        }
-        val query = DownloadManager.Query().setFilterById(downloadId)
-        downloadManager.query(query).use { cursor ->
-            if (cursor.moveToFirst()) {
-                downloadStatus =
-                    cursor.getInt(cursor.getColumnIndexOrThrow(DownloadManager.COLUMN_STATUS))
-                when (downloadStatus) {
-                    DownloadManager.STATUS_RUNNING -> {
-                        val totalBytes =
-                            cursor.getLong(
-                                cursor.getColumnIndexOrThrow(
-                                    DownloadManager.COLUMN_TOTAL_SIZE_BYTES
-                                )
-                            )
-                        if (totalBytes > 0) {
-                            val downloadedBytes =
-                                cursor.getLong(
-                                    cursor.getColumnIndexOrThrow(
-                                        DownloadManager.COLUMN_BYTES_DOWNLOADED_SO_FAR
-                                    )
-                                )
-                            progress = downloadedBytes.times(100).div(totalBytes).toInt()
+                val locations = context.getExternalFilesDirs(null)
+                val storage =
+                    if (previous == null) locations.getOrNull(storageIndex)
+                    else
+                        locations.filterNotNull().firstOrNull {
+                            File(it, "downloads") == File(previous.path).parentFile
                         }
-                    }
+                if (
+                    storage == null ||
+                        Environment.getExternalStorageState(storage) != Environment.MEDIA_MOUNTED
+                ) {
+                    return@withContext -1L to
+                        UiText.StringResource(CoreR.string.storage_unavailable)
+                }
+                val available = StatFs(storage.path).availableBytes
+                if (available < source.size) {
+                    return@withContext -1L to
+                        UiText.StringResource(
+                            CoreR.string.not_enough_storage,
+                            Formatter.formatFileSize(context, source.size),
+                            Formatter.formatFileSize(context, available),
+                        )
+                }
+                val dir = File(storage, "downloads")
+                if (!dir.isDirectory && !dir.mkdirs())
+                    return@withContext -1L to
+                        UiText.StringResource(CoreR.string.storage_unavailable)
 
-                    DownloadManager.STATUS_SUCCESSFUL -> {
-                        progress = 100
+                // Finish network lookups before handing any transfers to Android.
+                val episode = item as? FindroidEpisode
+                val show =
+                    if (previous == null && episode != null)
+                        jellyfinRepository.getShow(episode.seriesId)
+                    else null
+                val season =
+                    if (previous == null && episode != null)
+                        jellyfinRepository.getSeason(episode.seasonId)
+                    else null
+                val segments =
+                    if (previous == null) jellyfinRepository.getSegments(item.id) else emptyList()
+                val userId = jellyfinRepository.getUserId()
+                val serverId = appPreferences.getValue(appPreferences.currentServer)
+
+                mutations.withLock {
+                    val current = database.getSources(item.id).firstOrNull { it.id == sourceId }
+                    reusableDownload(current, retryDownloadId)?.let {
+                        return@withContext it to null
+                    }
+                    if (current != previous)
+                        return@withContext -1L to
+                            UiText.StringResource(CoreR.string.download_task_missing)
+
+                    withContext(NonCancellable) {
+                        val id =
+                            enqueueDownloads(item, source, dir, current) {
+                                if (current == null) {
+                                    if (item is FindroidMovie)
+                                        database.insertMovie(item.toFindroidMovieDto(serverId))
+                                    if (show != null && season != null && episode != null) {
+                                        database.insertShow(show.toFindroidShowDto(serverId))
+                                        database.insertSeason(season.toFindroidSeasonDto())
+                                        database.insertEpisode(
+                                            episode.toFindroidEpisodeDto(serverId)
+                                        )
+                                    }
+                                    database.insertUserData(item.toFindroidUserDataDto(userId))
+                                    for (segment in segments) database.insertSegment(
+                                        segment.toFindroidSegmentsDto(item.id)
+                                    )
+                                }
+                            }
+                        show?.let { startImagesDownloader(it) }
+                        season?.let { startImagesDownloader(it) }
+                        startImagesDownloader(item, id)
+                        id to null
                     }
                 }
-            } else {
-                downloadStatus = DownloadManager.STATUS_FAILED
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                Timber.e(e)
+                -1L to
+                    (e.localizedMessage?.let { UiText.DynamicString(it) }
+                        ?: UiText.StringResource(CoreR.string.unknown_error))
             }
         }
-        return Pair(downloadStatus, progress)
-    }
 
-    private suspend fun downloadExternalMediaStreams(
+    private suspend fun enqueueDownloads(
         item: FindroidItem,
         source: FindroidSource,
-        storageIndex: Int = 0,
-    ) {
-        val storageLocation = context.getExternalFilesDirs(null)[storageIndex]
-        for (mediaStream in source.mediaStreams.filter { it.isExternal }) {
-            val id = UUID.randomUUID()
-            val streamPath =
-                Uri.fromFile(
-                    File(storageLocation, "downloads/${item.id}.${source.id}.$id.download")
+        directory: File,
+        previous: FindroidSourceDto?,
+        saveMetadata: suspend () -> Unit,
+    ): Long {
+        // Android may still own the old path while a retry begins.
+        val file = File(directory, "${item.id}.${source.id}.${UUID.randomUUID()}$DOWNLOAD_SUFFIX")
+        if (previous != null) {
+            val retries = planStreamRetries(item, source, directory)
+            room.withWriteTransaction<Unit> {
+                database.setRetryPath(previous.id, file.path)
+                for (retry in retries) database.insertMediaStream(retry)
+            }
+            val id =
+                try {
+                    enqueue(
+                        source.path,
+                        item.name,
+                        file,
+                        DownloadManager.Request.VISIBILITY_VISIBLE_NOTIFY_COMPLETED,
+                    )
+                } catch (e: RuntimeException) {
+                    // Also covers providers that accepted a request before reporting an error.
+                    val accepted =
+                        downloadManager.findUnlinkedRequests(listOf(file.path))[file.path]
+                    if (accepted == null) {
+                        discardReplacement(previous.id)
+                        throw e
+                    }
+                    accepted
+                }
+            finishReplacement(previous, file.path, id)
+            resumeStreamRetries()
+            return id
+        }
+        val trickplay =
+            (item as? FindroidSources)
+                ?.trickplayInfo
+                ?.get(source.id)
+                ?.toFindroidTrickplayInfoDto(source.id)
+
+        val streams =
+            source.mediaStreams
+                .filter { it.isExternal && !it.path.isNullOrBlank() }
+                .map { stream ->
+                    val streamId = UUID.randomUUID()
+                    val path =
+                        File(directory, "${item.id}.${source.id}.$streamId$DOWNLOAD_SUFFIX").path
+                    stream to stream.toFindroidMediaStreamDto(streamId, source.id, path)
+                }
+
+        // Commit the destinations before enqueue. If the process dies at either side of the
+        // provider call, the next reader can match the existing request to its original row.
+        room.withWriteTransaction<Unit> {
+            saveMetadata()
+            database.insertSource(source.toFindroidSourceDto(item.id, file.path))
+            database.deleteMediaStreamsBySourceId(source.id)
+            for ((_, saved) in streams) database.insertMediaStream(saved)
+            if (trickplay != null) database.insertTrickplayInfo(trickplay)
+        }
+        // Once the main request exists, all of its external streams have also been considered.
+        for ((stream, saved) in streams) {
+            val streamDownloadId =
+                try {
+                    enqueue(
+                        requireNotNull(stream.path),
+                        stream.title,
+                        File(saved.path),
+                        DownloadManager.Request.VISIBILITY_HIDDEN,
+                    )
+                } catch (e: RuntimeException) {
+                    Timber.w(e, "Could not enqueue external stream")
+                    continue
+                }
+            database.setMediaStreamDownloadId(saved.id, streamDownloadId)
+        }
+        val id =
+            try {
+                enqueue(
+                    source.path,
+                    item.name,
+                    file,
+                    DownloadManager.Request.VISIBILITY_VISIBLE_NOTIFY_COMPLETED,
                 )
-            database.insertMediaStream(
-                mediaStream.toFindroidMediaStreamDto(id, source.id, streamPath.path.orEmpty())
-            )
-            val request =
-                DownloadManager.Request(mediaStream.path!!.toUri())
-                    .setTitle(mediaStream.title)
-                    .setAllowedOverMetered(
-                        appPreferences.getValue(appPreferences.downloadOverMobileData)
+            } catch (e: RuntimeException) {
+                val accepted = downloadManager.findUnlinkedRequests(listOf(file.path))[file.path]
+                if (accepted == null) {
+                    removeFiles(
+                        database.getMediaStreamsBySourceId(source.id).map {
+                            it.downloadId to it.path
+                        }
                     )
-                    .setAllowedOverRoaming(
-                        appPreferences.getValue(appPreferences.downloadWhenRoaming)
-                    )
-                    .setNotificationVisibility(DownloadManager.Request.VISIBILITY_HIDDEN)
-                    .setDestinationUri(streamPath)
-            val downloadId = downloadManager.enqueue(request)
-            database.setMediaStreamDownloadId(id, downloadId)
+                    throw e
+                }
+                accepted
+            }
+        database.setSourceDownloadId(source.id, id)
+        return id
+    }
+
+    private suspend fun finishReplacement(previous: FindroidSourceDto, path: String, id: Long) {
+        // Keep the old request and its failure available until Android has accepted the new one.
+        // retryPath stays durable through cleanup so a process restart can finish the handover.
+        removeFiles(listOf(previous.downloadId to previous.path))
+        database.replaceSourceDownload(previous.id, path, id)
+    }
+
+    private suspend fun planStreamRetries(
+        item: FindroidItem,
+        source: FindroidSource,
+        directory: File,
+    ): List<FindroidMediaStreamDto> {
+        val previous = database.getMediaStreamsBySourceId(source.id).toMutableList()
+        val retries = mutableListOf<FindroidMediaStreamDto>()
+        for (stream in source.mediaStreams.filter { it.isExternal && !it.path.isNullOrBlank() }) {
+            val old = previous.firstOrNull {
+                it.type == stream.type &&
+                    it.title == stream.title &&
+                    it.language == stream.language &&
+                    it.codec == stream.codec
+            }
+            if (old != null) {
+                previous.remove(old)
+                if (!old.path.endsWith(DOWNLOAD_SUFFIX) && File(old.path).isFile) continue
+                if (
+                    old.downloadId?.let {
+                        progressLocked(it).status != DownloadManager.STATUS_FAILED
+                    } == true
+                )
+                    continue
+            }
+            val streamId = UUID.randomUUID()
+            val path = File(directory, "${item.id}.${source.id}.$streamId$DOWNLOAD_SUFFIX").path
+            val saved = old ?: stream.toFindroidMediaStreamDto(streamId, source.id, path)
+            retries.add(saved.copy(retryPath = path, retryUrl = stream.path))
+        }
+        return retries
+    }
+
+    private suspend fun discardReplacement(sourceId: String) {
+        room.withWriteTransaction<Unit> {
+            database.deleteUnstartedRetryStreams(sourceId)
+            database.clearStreamRetries(sourceId)
+            database.setRetryPath(sourceId, null)
         }
     }
 
-    private suspend fun downloadTrickplayData(
-        itemId: UUID,
-        sourceId: String,
-        trickplayInfo: FindroidTrickplayInfo,
-    ) {
-        val maxIndex =
-            ceil(
-                    trickplayInfo.thumbnailCount
-                        .toDouble()
-                        .div(trickplayInfo.tileWidth * trickplayInfo.tileHeight)
+    // Only subtitle retries whose replacement video has been accepted are eligible here.
+    // The staged URL also lets a restarted process hand them to Android while offline.
+    private suspend fun resumeStreamRetries() {
+        val retries = database.getPendingStreamRetries()
+        if (retries.isEmpty()) return
+        val matches =
+            try {
+                downloadManager.findUnlinkedRequests(retries.mapNotNull { it.retryPath })
+            } catch (e: RuntimeException) {
+                Timber.w(e, "Could not query subtitle downloads")
+                return
+            }
+        for (stream in retries) {
+            val path = requireNotNull(stream.retryPath)
+            try {
+                val id =
+                    matches[path]
+                        ?: enqueue(
+                            requireNotNull(stream.retryUrl),
+                            stream.title,
+                            File(path),
+                            DownloadManager.Request.VISIBILITY_HIDDEN,
+                        )
+                if (path != stream.path) removeFiles(listOf(stream.downloadId to stream.path))
+                database.insertMediaStream(
+                    stream.copy(path = path, downloadId = id, retryPath = null, retryUrl = null)
                 )
-                .toInt()
-        val byteArrays = mutableListOf<ByteArray>()
-        for (i in 0..maxIndex) {
-            jellyfinRepository.getTrickplayData(itemId, trickplayInfo.width, i)?.let { byteArray ->
-                byteArrays.add(byteArray)
+            } catch (e: RuntimeException) {
+                Timber.w(e, "Could not resume the subtitle request")
             }
         }
-        saveTrickplayData(itemId, sourceId, trickplayInfo, byteArrays)
     }
 
-    private suspend fun saveTrickplayData(
-        itemId: UUID,
-        sourceId: String,
-        trickplayInfo: FindroidTrickplayInfo,
-        byteArrays: List<ByteArray>,
-    ) {
-        val basePath = "trickplay/$itemId/$sourceId"
-        database.insertTrickplayInfo(trickplayInfo.toFindroidTrickplayInfoDto(sourceId))
-        File(context.filesDir, basePath).mkdirs()
-        for ((i, byteArray) in byteArrays.withIndex()) {
-            val file = File(context.filesDir, "$basePath/$i")
-            file.writeBytes(byteArray)
+    private suspend fun recoverUnlinkedRequests() {
+        val sources = database.getUnlinkedSources()
+        val streams = database.getUnlinkedMediaStreams()
+        val replacements = database.getPendingReplacements()
+        val matches =
+            downloadManager.findUnlinkedRequests(
+                sources.map { it.path } +
+                    streams.map { it.path } +
+                    replacements.mapNotNull { it.retryPath }
+            )
+        for (source in sources) matches[source.path]?.let {
+            database.setSourceDownloadId(source.id, it)
+        }
+        for (stream in streams) matches[stream.path]?.let {
+            database.setMediaStreamDownloadId(stream.id, it)
+        }
+        for (source in replacements) {
+            val path = requireNotNull(source.retryPath)
+            val id = matches[path]
+            if (id == null) discardReplacement(source.id) else finishReplacement(source, path, id)
+        }
+        resumeStreamRetries()
+    }
+
+    override suspend fun reconcileDownloads(itemId: UUID?): List<FindroidSourceDto> =
+        withContext(Dispatchers.IO) {
+            mutations.withLock {
+                val saved =
+                    if (itemId == null) database.getSourcesWithPendingFiles()
+                    else database.getSources(itemId)
+                if (saved.isEmpty()) return@withLock emptyList()
+                try {
+                    recoverUnlinkedRequests()
+                } catch (e: RuntimeException) {
+                    Timber.w(e, "System downloads unavailable during recovery")
+                    return@withLock saved
+                }
+                val sources =
+                    if (itemId == null) database.getSourcesWithPendingFiles()
+                    else database.getSources(itemId)
+                for (source in sources) {
+                    if (source.path.endsWith(DOWNLOAD_SUFFIX))
+                        source.downloadId?.let { progressLocked(it) }
+                    for (stream in database.getMediaStreamsBySourceId(source.id)) {
+                        if (stream.path.endsWith(DOWNLOAD_SUFFIX))
+                            stream.downloadId?.let { progressLocked(it) }
+                    }
+                }
+                if (itemId == null) emptyList() else database.getSources(itemId)
+            }
+        }
+
+    private suspend fun reusableDownload(source: FindroidSourceDto?, retryId: Long?): Long? {
+        val id = source?.downloadId ?: return null
+        if (id != retryId || !source.path.endsWith(DOWNLOAD_SUFFIX)) return id
+        return id.takeUnless { progressLocked(id).status == DownloadManager.STATUS_FAILED }
+    }
+
+    private fun enqueue(url: String, title: String, file: File, visibility: Int): Long {
+        val request =
+            DownloadManager.Request(downloadUri(url, file))
+                .setTitle(title)
+                .setAllowedOverMetered(
+                    appPreferences.getValue(appPreferences.downloadOverMobileData)
+                )
+                .setAllowedOverRoaming(appPreferences.getValue(appPreferences.downloadWhenRoaming))
+                .setNotificationVisibility(visibility)
+                .setDestinationUri(Uri.fromFile(file))
+        return downloadManager.enqueue(request).also {
+            check(it >= 0) { context.getString(CoreR.string.download_failed) }
         }
     }
 
-    private fun startImagesDownloader(item: FindroidItem) {
-        val downloadImagesRequest =
-            OneTimeWorkRequestBuilder<ImagesDownloaderWorker>()
-                .setInputData(workDataOf(ImagesDownloaderWorker.KEY_ITEM_ID to item.id.toString()))
-                .build()
+    override suspend fun getProgress(downloadId: Long): DownloaderState =
+        withContext(Dispatchers.IO) {
+            try {
+                mutations.withLock { progressLocked(downloadId) }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: RuntimeException) {
+                Timber.w(e, "Could not reconcile system download %d", downloadId)
+                unavailableDownloadStatus()
+            }
+        }
 
-        workManager.enqueue(downloadImagesRequest)
+    private suspend fun progressLocked(id: Long): DownloaderState {
+        val state = downloadManager.readStatus(id)
+        if (state.isActive) return state
+        var source = database.getSourceByDownloadId(id)
+        var stream = if (source == null) database.getMediaStreamByDownloadId(id) else null
+        if (source == null && stream == null) {
+            recoverUnlinkedRequests()
+            source = database.getSourceByDownloadId(id)
+            stream = if (source == null) database.getMediaStreamByDownloadId(id) else null
+        }
+        val path =
+            source?.path
+                ?: stream?.path
+                ?: return failedDownload(CoreR.string.download_task_missing)
+        // Android may have pruned its entry after a successful rename, even before Room
+        // committed the new path. Only this app creates the final file for this attempt.
+        val file = File(path)
+        val finalFile = File(path.removeSuffix(DOWNLOAD_SUFFIX))
+        val alreadyMoved = finalFile.isFile && (file == finalFile || !file.exists())
+        if (!alreadyMoved && state.status != DownloadManager.STATUS_SUCCESSFUL) return state
+        val completed =
+            if (alreadyMoved) finalFile.path
+            else
+                completedDownloadPath(path)
+                    ?: return failedDownload(CoreR.string.download_file_unavailable)
+        if (path != completed) {
+            if (source != null) database.setSourcePath(source.id, completed)
+            else if (stream != null) database.setMediaStreamPath(stream.id, completed)
+        }
+        return DownloaderState(status = DownloadManager.STATUS_SUCCESSFUL, progress = 1f)
+    }
+
+    override suspend fun cancelDownload(item: FindroidItem, sourceId: String, downloadId: Long?) =
+        withContext(Dispatchers.IO) {
+            mutations.withLock {
+                val saved =
+                    database.getSources(item.id).firstOrNull { it.id == sourceId }
+                        ?: return@withLock
+                if (saved.downloadId != downloadId) return@withLock
+                recoverUnlinkedRequests()
+                database
+                    .getSources(item.id)
+                    .firstOrNull { it.id == sourceId }
+                    ?.let { removeSource(item, it) }
+                Unit
+            }
+        }
+
+    override suspend fun deleteItem(item: FindroidItem, source: FindroidSource) =
+        cancelDownload(item, source.id, source.downloadId)
+
+    private suspend fun downloadFiles(source: FindroidSourceDto): List<Pair<Long?, String>> =
+        listOf(source.downloadId to source.path) +
+            database.getMediaStreamsBySourceId(source.id).map { it.downloadId to it.path }
+
+    private fun removeFiles(files: List<Pair<Long?, String>>) {
+        val ids = files.mapNotNull { it.first }
+        if (ids.isNotEmpty()) downloadManager.remove(*ids.toLongArray())
+        for ((_, path) in files) File(path).delete()
+    }
+
+    private suspend fun removeSource(item: FindroidItem, source: FindroidSourceDto) =
+        withContext(NonCancellable) {
+            val files = downloadFiles(source)
+            removeFiles(files)
+            val removedItems = mutableListOf<UUID>()
+            room.withWriteTransaction {
+                database.deleteMediaStreamsBySourceId(source.id)
+                database.deleteSource(source.id)
+                if (database.getSources(item.id).isEmpty()) {
+                    removedItems.add(item.id)
+                    when (item) {
+                        is FindroidMovie -> database.deleteMovie(item.id)
+                        is FindroidEpisode -> {
+                            database.deleteEpisode(item.id)
+                            if (database.getEpisodesBySeasonId(item.seasonId).isEmpty()) {
+                                database.deleteSeason(item.seasonId)
+                                removedItems.add(item.seasonId)
+                                if (database.getSeasonsByShowId(item.seriesId).isEmpty()) {
+                                    database.deleteShow(item.seriesId)
+                                    removedItems.add(item.seriesId)
+                                }
+                            }
+                        }
+                    }
+                    for (id in removedItems) database.deleteUserData(id)
+                }
+            }
+            File(context.filesDir, "trickplay/${item.id}/${source.id}").deleteRecursively()
+            for (id in removedItems) {
+                File(context.filesDir, "trickplay/$id").deleteRecursively()
+                File(context.filesDir, "images/$id").deleteRecursively()
+            }
+        }
+
+    private fun startImagesDownloader(item: FindroidItem, downloadId: Long = -1L) {
+        val request =
+            OneTimeWorkRequestBuilder<ImagesDownloaderWorker>()
+                .setInputData(
+                    workDataOf(
+                        ImagesDownloaderWorker.KEY_ITEM_ID to item.id.toString(),
+                        ImagesDownloaderWorker.KEY_DOWNLOAD_ID to downloadId,
+                    )
+                )
+                .build()
+        try {
+            workManager.enqueue(request)
+        } catch (e: RuntimeException) {
+            Timber.w(e, "Could not schedule offline artwork")
+        }
     }
 }

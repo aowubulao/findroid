@@ -172,9 +172,11 @@ class JellyfinRepositoryOfflineImpl(
                     .filter { if (seriesId != null) it.id == seriesId else true }
             for (show in shows) {
                 val episodes =
-                    database.getEpisodesByShowId(show.id).map {
-                        it.toFindroidEpisode(database, jellyfinApi.userId!!)
-                    }
+                    database
+                        .getEpisodesByShowId(show.id)
+                        .map { it.toFindroidEpisode(database, jellyfinApi.userId!!) }
+                        .filter { it.canPlay }
+                if (episodes.isEmpty()) continue
                 val indexOfLastPlayed = episodes.indexOfLast { it.played }
                 if (indexOfLastPlayed == -1) {
                     result.add(episodes.first())

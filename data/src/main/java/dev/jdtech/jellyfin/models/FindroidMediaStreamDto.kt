@@ -22,6 +22,8 @@ data class FindroidMediaStreamDto(
     val width: Int?,
     val videoDoViTitle: String?,
     val downloadId: Long? = null,
+    val retryPath: String? = null,
+    val retryUrl: String? = null,
 )
 
 fun FindroidMediaStream.toFindroidMediaStreamDto(

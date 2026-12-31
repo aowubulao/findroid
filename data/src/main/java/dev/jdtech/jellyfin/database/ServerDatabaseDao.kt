@@ -104,6 +104,28 @@ interface ServerDatabaseDao {
     @Query("SELECT * FROM sources WHERE downloadId = :downloadId")
     suspend fun getSourceByDownloadId(downloadId: Long): FindroidSourceDto?
 
+    @Query("SELECT * FROM sources WHERE downloadId IS NULL AND path LIKE '%.download'")
+    suspend fun getUnlinkedSources(): List<FindroidSourceDto>
+
+    @Query("SELECT * FROM sources WHERE retryPath IS NOT NULL")
+    suspend fun getPendingReplacements(): List<FindroidSourceDto>
+
+    @Query("UPDATE sources SET retryPath = :path WHERE id = :id")
+    suspend fun setRetryPath(id: String, path: String?)
+
+    @Query(
+        "UPDATE sources SET path = :path, downloadId = :downloadId, retryPath = NULL WHERE id = :id"
+    )
+    suspend fun replaceSourceDownload(id: String, path: String, downloadId: Long)
+
+    @Query(
+        "SELECT * FROM sources WHERE path LIKE '%.download' OR retryPath IS NOT NULL OR id IN (SELECT sourceId FROM mediastreams WHERE path LIKE '%.download' OR retryPath IS NOT NULL)"
+    )
+    suspend fun getSourcesWithPendingFiles(): List<FindroidSourceDto>
+
+    @Query("UPDATE sources SET downloadId = :downloadId WHERE id = :id")
+    suspend fun setSourceDownloadId(id: String, downloadId: Long)
+
     @Query("UPDATE sources SET path = :path WHERE id = :id")
     suspend fun setSourcePath(id: String, path: String)
 
@@ -124,6 +146,27 @@ interface ServerDatabaseDao {
 
     @Query("SELECT * FROM mediastreams WHERE downloadId = :downloadId")
     suspend fun getMediaStreamByDownloadId(downloadId: Long): FindroidMediaStreamDto?
+
+    @Query("SELECT * FROM mediastreams WHERE downloadId IS NULL AND path LIKE '%.download'")
+    suspend fun getUnlinkedMediaStreams(): List<FindroidMediaStreamDto>
+
+    @Query(
+        "SELECT m.* FROM mediastreams m JOIN sources s ON s.id = m.sourceId WHERE m.retryPath IS NOT NULL AND s.retryPath IS NULL"
+    )
+    suspend fun getPendingStreamRetries(): List<FindroidMediaStreamDto>
+
+    @Query(
+        "DELETE FROM mediastreams WHERE sourceId = :sourceId AND path = retryPath AND downloadId IS NULL"
+    )
+    suspend fun deleteUnstartedRetryStreams(sourceId: String)
+
+    @Query("UPDATE mediastreams SET retryPath = NULL, retryUrl = NULL WHERE sourceId = :sourceId")
+    suspend fun clearStreamRetries(sourceId: String)
+
+    @Query(
+        "SELECT EXISTS (SELECT 1 FROM episodes JOIN sources ON sources.itemId = episodes.id WHERE seasonId = :id AND sources.path NOT LIKE '%.download')"
+    )
+    suspend fun hasDownloadedEpisodeInSeason(id: UUID): Boolean
 
     @Query("UPDATE mediastreams SET downloadId = :downloadId WHERE id = :id")
     suspend fun setMediaStreamDownloadId(id: UUID, downloadId: Long)

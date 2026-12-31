@@ -153,8 +153,11 @@ fun ItemButtonsBar(
                         }
                     }
                 }
-                if (downloaderState != null && !downloaderState.isDownloading) {
-                    if (item.isDownloaded()) {
+                if (downloaderState != null && !downloaderState.showCard) {
+                    if (
+                        item.isDownloaded() ||
+                            downloaderState.status == DownloadManager.STATUS_SUCCESSFUL
+                    ) {
                         FilledTonalIconButton(onClick = { deleteDownloadDialogOpen = true }) {
                             Icon(
                                 painter = painterResource(CoreR.drawable.ic_trash),
@@ -182,12 +185,14 @@ fun ItemButtonsBar(
                 }
             }
             if (downloaderState != null) {
-                AnimatedVisibility(downloaderState.isDownloading) {
+                AnimatedVisibility(downloaderState.showCard) {
                     Column {
                         DownloaderCard(
                             state = downloaderState,
                             onCancelClick = { cancelDownloadDialogOpen = true },
-                            onRetryClick = { onDownloadClick(selectedStorageIndex) },
+                            onRetryClick =
+                                if (item.canDownload) ({ onDownloadClick(selectedStorageIndex) })
+                                else null,
                         )
                         Spacer(Modifier.height(MaterialTheme.spacings.small))
                     }

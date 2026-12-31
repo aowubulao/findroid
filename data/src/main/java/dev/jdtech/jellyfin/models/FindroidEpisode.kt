@@ -107,7 +107,7 @@ suspend fun FindroidEpisodeDto.toFindroidEpisode(
         sources = sources,
         played = userData.played,
         favorite = userData.favorite,
-        canPlay = true,
+        canPlay = sources.any { it.isDownloaded },
         canDownload = false,
         runtimeTicks = runtimeTicks,
         playbackPositionTicks = userData.playbackPositionTicks,

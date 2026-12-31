@@ -3,6 +3,7 @@ package dev.jdtech.jellyfin.film.presentation.season
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import dagger.hilt.android.lifecycle.HiltViewModel
+import dev.jdtech.jellyfin.repository.DownloadReconciler
 import dev.jdtech.jellyfin.repository.JellyfinRepository
 import java.util.UUID
 import javax.inject.Inject
@@ -12,7 +13,9 @@ import kotlinx.coroutines.launch
 import org.jellyfin.sdk.model.api.ItemFields
 
 @HiltViewModel
-class SeasonViewModel @Inject constructor(private val repository: JellyfinRepository) :
+class SeasonViewModel
+@Inject
+constructor(private val repository: JellyfinRepository, private val downloads: DownloadReconciler) :
     ViewModel() {
     private val _state = MutableStateFlow(SeasonState())
     val state = _state.asStateFlow()
@@ -23,6 +26,7 @@ class SeasonViewModel @Inject constructor(private val repository: JellyfinReposi
         this.seasonId = seasonId
         viewModelScope.launch {
             try {
+                downloads.reconcilePendingDownloads()
                 val season = repository.getSeason(seasonId)
                 val episodes =
                     repository.getEpisodes(
